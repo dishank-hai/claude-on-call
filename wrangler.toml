@@ -1,0 +1,35 @@
+name = "claude-on-call"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Durable Objects for session state
+[[durable_objects.bindings]]
+name = "INCIDENT_STATE"
+class_name = "IncidentState"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["IncidentState"]
+
+# D1 Database for caching
+[[d1_databases]]
+binding = "DB"
+database_name = "claude-on-call-cache"
+database_id = "placeholder-replace-with-actual-id"
+
+# R2 Bucket for audit logs
+[[r2_buckets]]
+binding = "AUDIT_LOGS"
+bucket_name = "claude-on-call-audit"
+
+# Environment variables (secrets set via wrangler secret put)
+[vars]
+ENVIRONMENT = "development"
+
+# Development overrides
+[env.development]
+vars = { ENVIRONMENT = "development", USE_MOCKS = "true" }
+
+[env.production]
+vars = { ENVIRONMENT = "production", USE_MOCKS = "false" }
