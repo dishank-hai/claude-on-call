@@ -10,10 +10,9 @@ import type {
   AgentAction,
   Session,
   Actor,
-  ToolResult,
   IntegrationContext,
 } from '../types';
-import { allTools, createIntegrations, toolApprovalLevels } from '../integrations';
+import { allTools, createIntegrations } from '../integrations';
 import type { Integrations } from '../integrations';
 import { ApprovalGate } from '../safety/approval';
 import { CircuitBreaker } from '../safety/circuit-breaker';
@@ -75,6 +74,20 @@ interface ToolResultBlock {
   is_error?: boolean;
 }
 
+// Session turn limit to prevent runaway API costs
+const MAX_TURNS_PER_SESSION = 50;
+
+/**
+ * Orchestrates the Claude agent loop for incident investigation.
+ * Manages tool execution, approval workflows, and conversation history.
+ *
+ * The orchestrator runs an agentic loop that:
+ * - Sends messages to Claude with available tools
+ * - Processes tool calls and executes them against integrations
+ * - Handles approval gates for sensitive operations
+ * - Tracks circuit breaker state to prevent runaway errors
+ * - Maintains audit logs of all actions
+ */
 export class AgentOrchestrator {
   private client: Anthropic;
   private integrations: Integrations;
@@ -85,6 +98,7 @@ export class AgentOrchestrator {
   private actions: AgentAction[] = [];
   private maxTurns = 10;
   private currentTurn = 0;
+  private sessionTurnCount = 0;
 
   constructor(
     apiKey: string,
@@ -103,9 +117,30 @@ export class AgentOrchestrator {
   }
 
   /**
-   * Process an agent request through the agentic loop
+   * Process a user request through the agent loop.
+   *
+   * Executes an agentic loop that sends messages to Claude, processes tool calls,
+   * and handles approval workflows. The loop continues until Claude returns a final
+   * response, requests approval for a sensitive action, or the maximum turn limit
+   * is reached.
+   *
+   * @param request - The agent request containing session context, user message, and user info
+   * @returns Agent response with status ('complete', 'pending_approval', or 'error'),
+   *          the assistant's message, and a list of all actions taken
    */
   async process(request: AgentRequest): Promise<AgentResponse> {
+    // Check session turn limit to prevent API cost abuse
+    if (this.sessionTurnCount >= MAX_TURNS_PER_SESSION) {
+      return {
+        message: 'Session turn limit exceeded. Please start a new session to continue.',
+        actions: this.actions,
+        status: 'error',
+      };
+    }
+
+    // Increment session turn count
+    this.sessionTurnCount++;
+
     // Check circuit breaker
     if (!this.circuitBreaker.canExecute()) {
       return {
@@ -309,7 +344,17 @@ export class AgentOrchestrator {
   }
 
   /**
-   * Continue processing after approval
+   * Continue processing after a human approves or rejects a pending action.
+   *
+   * When the agent requests approval for a sensitive operation (e.g., creating a PR,
+   * resolving an incident), this method handles the approval response and either
+   * executes the approved action or acknowledges the rejection.
+   *
+   * @param approvalRequestId - The unique ID of the pending approval request
+   * @param approved - Whether the action was approved (true) or rejected (false)
+   * @param userId - The ID of the user who approved or rejected the action
+   * @param request - The original agent request for session context
+   * @returns Agent response with the result of the approved action, or acknowledgment of rejection
    */
   async continueWithApproval(
     approvalRequestId: string,

@@ -12,8 +12,52 @@ import type {
 } from '../types';
 import { toolApprovalLevels } from '../integrations';
 
+/**
+ * Storage interface for approval requests.
+ * TODO: Implement DurableObjectApprovalStorage that calls IncidentState DO
+ * via the /approvals endpoints added in src/state/incident.ts
+ */
+export interface ApprovalStorage {
+  get(id: string): Promise<ApprovalRequest | undefined>;
+  set(id: string, request: ApprovalRequest): Promise<void>;
+  delete(id: string): Promise<boolean>;
+  list(): Promise<ApprovalRequest[]>;
+}
+
+/**
+ * In-memory implementation of ApprovalStorage.
+ * TODO: Replace with DurableObjectApprovalStorage for persistence across restarts.
+ * The IncidentState Durable Object already has approval storage endpoints:
+ * - GET /approvals - list all approvals
+ * - POST /approvals - save an approval
+ * - GET /approvals/:id - get a specific approval
+ * - PATCH /approvals/:id - update an approval
+ * - DELETE /approvals/:id - delete an approval
+ */
+class InMemoryApprovalStorage implements ApprovalStorage {
+  private approvals: Map<string, ApprovalRequest> = new Map();
+
+  async get(id: string): Promise<ApprovalRequest | undefined> {
+    return this.approvals.get(id);
+  }
+
+  async set(id: string, request: ApprovalRequest): Promise<void> {
+    this.approvals.set(id, request);
+  }
+
+  async delete(id: string): Promise<boolean> {
+    return this.approvals.delete(id);
+  }
+
+  async list(): Promise<ApprovalRequest[]> {
+    return Array.from(this.approvals.values());
+  }
+}
+
 export class ApprovalGate {
-  private pendingApprovals: Map<string, ApprovalRequest> = new Map();
+  // TODO: Accept ApprovalStorage in constructor for dependency injection
+  // e.g., constructor(storage?: ApprovalStorage) { this.storage = storage ?? new InMemoryApprovalStorage(); }
+  private storage: ApprovalStorage = new InMemoryApprovalStorage();
   private approvalTimeoutMs = 5 * 60 * 1000; // 5 minutes
 
   /**
@@ -76,7 +120,7 @@ export class ApprovalGate {
       status: 'pending',
     };
 
-    this.pendingApprovals.set(request.id, request);
+    await this.storage.set(request.id, request);
     return request;
   }
 
@@ -84,7 +128,7 @@ export class ApprovalGate {
    * Approve a pending request
    */
   async approve(requestId: string, userId: string, session: Session): Promise<ApprovalRequest | null> {
-    const request = this.pendingApprovals.get(requestId);
+    const request = await this.storage.get(requestId);
     if (!request) return null;
 
     // Check if user has authority to approve
@@ -97,13 +141,13 @@ export class ApprovalGate {
     // Check expiration
     if (new Date(request.expiresAt) < new Date()) {
       request.status = 'expired';
-      this.pendingApprovals.delete(requestId);
+      await this.storage.delete(requestId);
       return request;
     }
 
     request.status = 'approved';
     request.approvedBy = userId;
-    this.pendingApprovals.delete(requestId);
+    await this.storage.delete(requestId);
 
     return request;
   }
@@ -112,13 +156,13 @@ export class ApprovalGate {
    * Reject a pending request
    */
   async reject(requestId: string, userId: string, reason?: string): Promise<ApprovalRequest | null> {
-    const request = this.pendingApprovals.get(requestId);
+    const request = await this.storage.get(requestId);
     if (!request) return null;
 
     request.status = 'rejected';
     request.rejectedBy = userId;
     request.reason = reason;
-    this.pendingApprovals.delete(requestId);
+    await this.storage.delete(requestId);
 
     return request;
   }
@@ -126,15 +170,16 @@ export class ApprovalGate {
   /**
    * Get a pending approval request
    */
-  getPendingApproval(requestId: string): ApprovalRequest | undefined {
-    return this.pendingApprovals.get(requestId);
+  async getPendingApproval(requestId: string): Promise<ApprovalRequest | undefined> {
+    return this.storage.get(requestId);
   }
 
   /**
    * List all pending approvals for a session
    */
-  listPendingApprovals(): ApprovalRequest[] {
-    return Array.from(this.pendingApprovals.values()).filter(
+  async listPendingApprovals(): Promise<ApprovalRequest[]> {
+    const all = await this.storage.list();
+    return all.filter(
       r => r.status === 'pending' && new Date(r.expiresAt) > new Date()
     );
   }
@@ -142,14 +187,15 @@ export class ApprovalGate {
   /**
    * Clean up expired approvals
    */
-  cleanupExpired(): number {
+  async cleanupExpired(): Promise<number> {
     let cleaned = 0;
     const now = new Date();
+    const all = await this.storage.list();
 
-    for (const [id, request] of this.pendingApprovals) {
+    for (const request of all) {
       if (new Date(request.expiresAt) < now) {
         request.status = 'expired';
-        this.pendingApprovals.delete(id);
+        await this.storage.delete(request.id);
         cleaned++;
       }
     }

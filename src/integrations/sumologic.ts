@@ -47,9 +47,7 @@ export class SumoLogicClient {
   private db: D1Database;
   private useMocks: boolean;
   private baseUrl = 'https://api.sumologic.com/api/v1';
-  private searchTimeoutMs = 5 * 60 * 1000; // 5 minutes
-  private pollIntervalMs = 1000; // Start with 1 second
-  private maxPollIntervalMs = 10000; // Max 10 seconds
+  private defaultTimeoutMs = 5 * 60 * 1000; // 5 minutes default
 
   constructor(context: IntegrationContext) {
     this.accessId = context.apiKeys.sumo.accessId;
@@ -58,8 +56,177 @@ export class SumoLogicClient {
     this.useMocks = context.useMocks;
   }
 
+  // ============================================================
+  // Non-blocking async search API
+  // ============================================================
+
   /**
-   * Search logs with a query
+   * Start a search job and return the job ID immediately (non-blocking)
+   */
+  async startSearch(options: {
+    query: string;
+    from: string;
+    to: string;
+    timeZone?: string;
+  }): Promise<{ jobId: string }> {
+    if (this.useMocks) {
+      // Return a mock job ID
+      return { jobId: `mock-job-${Date.now()}` };
+    }
+
+    const response = await fetch(`${this.baseUrl}/search/jobs`, {
+      method: 'POST',
+      headers: this.getHeaders(),
+      body: JSON.stringify({
+        query: options.query,
+        from: options.from,
+        to: options.to,
+        timeZone: options.timeZone ?? 'UTC',
+      }),
+    });
+
+    if (!response.ok) {
+      const error = await response.text();
+      throw new Error(`Sumo Logic API error: ${response.status} - ${error}`);
+    }
+
+    const data = await response.json() as { id: string };
+    return { jobId: data.id };
+  }
+
+  /**
+   * Check the status of a search job (non-blocking)
+   */
+  async getSearchStatus(jobId: string): Promise<SumoSearchJob> {
+    if (this.useMocks) {
+      // Mock jobs are always done immediately
+      return {
+        id: jobId,
+        status: 'DONE GATHERING RESULTS',
+        messageCount: MOCK_LOGS.length,
+        recordCount: 0,
+      };
+    }
+
+    const response = await fetch(`${this.baseUrl}/search/jobs/${jobId}`, {
+      headers: this.getHeaders(),
+    });
+
+    if (!response.ok) {
+      throw new Error(`Failed to get job status: ${response.status}`);
+    }
+
+    return response.json() as Promise<SumoSearchJob>;
+  }
+
+  /**
+   * Get results for a completed search job (non-blocking)
+   * Only call this when job status is 'DONE GATHERING RESULTS'
+   */
+  async getSearchResults(
+    jobId: string,
+    options: { limit?: number; offset?: number; deleteJob?: boolean } = {}
+  ): Promise<SumoLogEntry[]> {
+    const limit = options.limit ?? 100;
+    const offset = options.offset ?? 0;
+    const deleteJob = options.deleteJob ?? false;
+
+    if (this.useMocks) {
+      return MOCK_LOGS.slice(offset, offset + limit);
+    }
+
+    const response = await fetch(
+      `${this.baseUrl}/search/jobs/${jobId}/messages?offset=${offset}&limit=${limit}`,
+      { headers: this.getHeaders() }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Failed to get search results: ${response.status}`);
+    }
+
+    const data = await response.json() as { messages: Array<{ map: SumoLogEntry }> };
+
+    if (deleteJob) {
+      await this.deleteSearchJob(jobId);
+    }
+
+    return data.messages.map(m => m.map);
+  }
+
+  /**
+   * Get aggregation records for a completed search job (non-blocking)
+   * Only call this when job status is 'DONE GATHERING RESULTS'
+   */
+  async getSearchRecords(
+    jobId: string,
+    options: { limit?: number; offset?: number; deleteJob?: boolean } = {}
+  ): Promise<Record<string, number>> {
+    const limit = options.limit ?? 100;
+    const offset = options.offset ?? 0;
+    const deleteJob = options.deleteJob ?? false;
+
+    if (this.useMocks) {
+      return {
+        'error_count': 15,
+        'warn_count': 42,
+        'total': 57,
+      };
+    }
+
+    const response = await fetch(
+      `${this.baseUrl}/search/jobs/${jobId}/records?offset=${offset}&limit=${limit}`,
+      { headers: this.getHeaders() }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Failed to get search records: ${response.status}`);
+    }
+
+    const data = await response.json() as { records: Array<{ map: Record<string, string> }> };
+
+    if (deleteJob) {
+      await this.deleteSearchJob(jobId);
+    }
+
+    // Convert records to number map
+    const result: Record<string, number> = {};
+    for (const record of data.records) {
+      for (const [key, value] of Object.entries(record.map)) {
+        const numValue = parseFloat(value);
+        if (!isNaN(numValue)) {
+          result[key] = numValue;
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Delete a search job to clean up resources
+   */
+  async deleteSearchJob(jobId: string): Promise<void> {
+    if (this.useMocks) {
+      return;
+    }
+
+    try {
+      await fetch(`${this.baseUrl}/search/jobs/${jobId}`, {
+        method: 'DELETE',
+        headers: this.getHeaders(),
+      });
+    } catch {
+      // Ignore delete errors
+    }
+  }
+
+  // ============================================================
+  // High-level convenience methods (blocking - use for simple cases)
+  // For non-blocking usage, use startSearch/getSearchStatus/getSearchResults
+  // ============================================================
+
+  /**
+   * Search logs with a query (blocking - polls until complete)
+   * For non-blocking usage, use startSearch/getSearchStatus/getSearchResults
    */
   async searchLogs(options: {
     query: string;
@@ -67,6 +234,7 @@ export class SumoLogicClient {
     to: string;
     limit?: number;
     timeZone?: string;
+    timeoutMs?: number;
   }): Promise<SumoLogEntry[]> {
     if (this.useMocks) {
       // Filter mock logs based on time range
@@ -79,14 +247,34 @@ export class SumoLogicClient {
     }
 
     // Create search job
-    const job = await this.createSearchJob(options);
+    const { jobId } = await this.startSearch(options);
 
-    // Poll for results
-    const results = await this.pollForResults(job.id, {
-      limit: options.limit ?? 100,
-    });
+    // Poll for results with configurable timeout
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
+    const startTime = Date.now();
+    let pollInterval = 1000; // Start with 1 second
+    const maxPollInterval = 10000; // Max 10 seconds
 
-    return results;
+    while (Date.now() - startTime < timeoutMs) {
+      const status = await this.getSearchStatus(jobId);
+
+      if (status.status === 'DONE GATHERING RESULTS') {
+        return this.getSearchResults(jobId, { limit: options.limit ?? 100, deleteJob: true });
+      }
+
+      if (status.status === 'FORCE PAUSED') {
+        await this.deleteSearchJob(jobId);
+        throw new Error('Search job was force paused');
+      }
+
+      // Exponential backoff
+      await new Promise(resolve => setTimeout(resolve, pollInterval));
+      pollInterval = Math.min(pollInterval * 1.5, maxPollInterval);
+    }
+
+    // Timeout - delete job and throw
+    await this.deleteSearchJob(jobId);
+    throw new Error(`Search timed out after ${timeoutMs / 1000} seconds`);
   }
 
   /**
@@ -145,7 +333,8 @@ export class SumoLogicClient {
   }
 
   /**
-   * Get aggregated metrics from logs
+   * Get aggregated metrics from logs (blocking - polls until complete)
+   * For non-blocking usage, use startSearch/getSearchStatus/getSearchRecords
    */
   async getMetrics(options: {
     query: string;
@@ -153,6 +342,7 @@ export class SumoLogicClient {
     to: string;
     aggregation: 'count' | 'avg' | 'sum' | 'min' | 'max';
     groupBy?: string;
+    timeoutMs?: number;
   }): Promise<Record<string, number>> {
     if (this.useMocks) {
       return {
@@ -170,152 +360,39 @@ export class SumoLogicClient {
       aggregatedQuery += ` | ${options.aggregation}`;
     }
 
-    const job = await this.createSearchJob({
+    const { jobId } = await this.startSearch({
       query: aggregatedQuery,
       from: options.from,
       to: options.to,
     });
 
-    // For aggregation queries, we get records instead of messages
-    const records = await this.pollForRecords(job.id);
-    return records;
-  }
-
-  // Private methods
-
-  private async createSearchJob(options: {
-    query: string;
-    from: string;
-    to: string;
-    timeZone?: string;
-  }): Promise<SumoSearchJob> {
-    const response = await fetch(`${this.baseUrl}/search/jobs`, {
-      method: 'POST',
-      headers: this.getHeaders(),
-      body: JSON.stringify({
-        query: options.query,
-        from: options.from,
-        to: options.to,
-        timeZone: options.timeZone ?? 'UTC',
-      }),
-    });
-
-    if (!response.ok) {
-      const error = await response.text();
-      throw new Error(`Sumo Logic API error: ${response.status} - ${error}`);
-    }
-
-    const data = await response.json() as { id: string };
-    return { id: data.id, status: 'NOT STARTED' };
-  }
-
-  private async pollForResults(
-    jobId: string,
-    options: { limit?: number } = {}
-  ): Promise<SumoLogEntry[]> {
-    const limit = options.limit ?? 100;
+    // Poll for results with configurable timeout
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const startTime = Date.now();
-    let pollInterval = this.pollIntervalMs;
+    let pollInterval = 1000;
+    const maxPollInterval = 10000;
 
-    while (Date.now() - startTime < this.searchTimeoutMs) {
-      const status = await this.getJobStatus(jobId);
+    while (Date.now() - startTime < timeoutMs) {
+      const status = await this.getSearchStatus(jobId);
 
       if (status.status === 'DONE GATHERING RESULTS') {
-        // Fetch messages
-        const response = await fetch(
-          `${this.baseUrl}/search/jobs/${jobId}/messages?offset=0&limit=${limit}`,
-          { headers: this.getHeaders() }
-        );
-
-        if (!response.ok) {
-          throw new Error(`Failed to get search results: ${response.status}`);
-        }
-
-        const data = await response.json() as { messages: Array<{ map: SumoLogEntry }> };
-
-        // Delete the job to clean up
-        await this.deleteJob(jobId);
-
-        return data.messages.map(m => m.map);
+        return this.getSearchRecords(jobId, { deleteJob: true });
       }
 
       if (status.status === 'FORCE PAUSED') {
+        await this.deleteSearchJob(jobId);
         throw new Error('Search job was force paused');
       }
 
-      // Exponential backoff
-      await this.sleep(pollInterval);
-      pollInterval = Math.min(pollInterval * 1.5, this.maxPollIntervalMs);
+      await new Promise(resolve => setTimeout(resolve, pollInterval));
+      pollInterval = Math.min(pollInterval * 1.5, maxPollInterval);
     }
 
-    // Timeout - delete job and throw
-    await this.deleteJob(jobId);
-    throw new Error('Search timed out after 5 minutes');
+    await this.deleteSearchJob(jobId);
+    throw new Error(`Search timed out after ${timeoutMs / 1000} seconds`);
   }
 
-  private async pollForRecords(jobId: string): Promise<Record<string, number>> {
-    const startTime = Date.now();
-    let pollInterval = this.pollIntervalMs;
-
-    while (Date.now() - startTime < this.searchTimeoutMs) {
-      const status = await this.getJobStatus(jobId);
-
-      if (status.status === 'DONE GATHERING RESULTS') {
-        const response = await fetch(
-          `${this.baseUrl}/search/jobs/${jobId}/records?offset=0&limit=100`,
-          { headers: this.getHeaders() }
-        );
-
-        if (!response.ok) {
-          throw new Error(`Failed to get search records: ${response.status}`);
-        }
-
-        const data = await response.json() as { records: Array<{ map: Record<string, string> }> };
-        await this.deleteJob(jobId);
-
-        // Convert records to number map
-        const result: Record<string, number> = {};
-        for (const record of data.records) {
-          for (const [key, value] of Object.entries(record.map)) {
-            const numValue = parseFloat(value);
-            if (!isNaN(numValue)) {
-              result[key] = numValue;
-            }
-          }
-        }
-        return result;
-      }
-
-      await this.sleep(pollInterval);
-      pollInterval = Math.min(pollInterval * 1.5, this.maxPollIntervalMs);
-    }
-
-    await this.deleteJob(jobId);
-    throw new Error('Search timed out');
-  }
-
-  private async getJobStatus(jobId: string): Promise<SumoSearchJob> {
-    const response = await fetch(`${this.baseUrl}/search/jobs/${jobId}`, {
-      headers: this.getHeaders(),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Failed to get job status: ${response.status}`);
-    }
-
-    return response.json() as Promise<SumoSearchJob>;
-  }
-
-  private async deleteJob(jobId: string): Promise<void> {
-    try {
-      await fetch(`${this.baseUrl}/search/jobs/${jobId}`, {
-        method: 'DELETE',
-        headers: this.getHeaders(),
-      });
-    } catch {
-      // Ignore delete errors
-    }
-  }
+  // Private methods
 
   private getHeaders(): Record<string, string> {
     const auth = btoa(`${this.accessId}:${this.accessKey}`);
@@ -325,17 +402,95 @@ export class SumoLogicClient {
       'Accept': 'application/json',
     };
   }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
 }
 
 // Tool definitions for Claude
 export const sumoTools: ToolDefinition[] = [
+  // Non-blocking async search tools
+  {
+    name: 'sumo_start_search',
+    description: 'Start a Sumo Logic search job and return the job ID immediately. Use sumo_get_search_status to check progress and sumo_get_search_results to retrieve results when done.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Sumo Logic search query (e.g., "error AND service=api")',
+        },
+        from: {
+          type: 'string',
+          description: 'Start time in ISO8601 format',
+        },
+        to: {
+          type: 'string',
+          description: 'End time in ISO8601 format',
+        },
+        time_zone: {
+          type: 'string',
+          description: 'Time zone for the search (default: UTC)',
+        },
+      },
+      required: ['query', 'from', 'to'],
+    },
+  },
+  {
+    name: 'sumo_get_search_status',
+    description: 'Check the status of a Sumo Logic search job. Returns status like "NOT STARTED", "GATHERING RESULTS", "DONE GATHERING RESULTS", or "FORCE PAUSED".',
+    input_schema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'The search job ID returned by sumo_start_search',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'sumo_get_search_results',
+    description: 'Get results from a completed Sumo Logic search job. Only call when status is "DONE GATHERING RESULTS".',
+    input_schema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'The search job ID',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum number of logs to return (default: 100)',
+        },
+        offset: {
+          type: 'number',
+          description: 'Number of results to skip (default: 0)',
+        },
+        delete_job: {
+          type: 'boolean',
+          description: 'Delete the job after retrieving results (default: false)',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'sumo_delete_search_job',
+    description: 'Delete a Sumo Logic search job to clean up resources.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'The search job ID to delete',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  // Convenience tools (blocking - poll until complete)
   {
     name: 'sumo_search_logs',
-    description: 'Search Sumo Logic logs with a query. Returns matching log entries within the specified time range.',
+    description: 'Search Sumo Logic logs with a query. Returns matching log entries within the specified time range. Note: This is a blocking operation that polls until complete.',
     input_schema: {
       type: 'object',
       properties: {
@@ -354,6 +509,10 @@ export const sumoTools: ToolDefinition[] = [
         limit: {
           type: 'number',
           description: 'Maximum number of logs to return (default: 100)',
+        },
+        timeout_ms: {
+          type: 'number',
+          description: 'Timeout in milliseconds (default: 300000 = 5 minutes)',
         },
       },
       required: ['query', 'from', 'to'],

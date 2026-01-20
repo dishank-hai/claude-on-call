@@ -31,6 +31,9 @@ export interface Env {
   // Variables
   ENVIRONMENT: 'development' | 'production';
   USE_MOCKS: string;
+
+  // API Authentication
+  API_KEY: string;
 }
 
 // ============================================================================

@@ -5,14 +5,13 @@
 
 import { App, LogLevel } from '@slack/bolt';
 import type { Env, Session, AgentRequest } from '../types';
+import { validateIncidentId } from '../validation';
 
 // Use any for Slack Block Kit types to avoid complex type gymnastics
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyBlock = any;
 import { AgentOrchestrator } from '../agent/orchestrator';
 import {
-  incidentCard,
-  approvalRequestBlock,
   thinkingIndicator,
   agentResponseBlock,
   errorBlock,
@@ -21,13 +20,69 @@ import {
   handoffSummaryBlock,
 } from './blocks';
 
-// Session store (in production, would use Durable Objects)
-const sessions = new Map<string, SessionState>();
-
 interface SessionState {
   session: Session;
   orchestrator: AgentOrchestrator;
   threadTs: string;
+}
+
+interface StoredBotSession {
+  session: Session & { participants: [string, unknown][] };
+  threadTs: string;
+}
+
+// Helper functions for Durable Object session storage
+async function getSessionFromDO(env: Env, threadTs: string): Promise<StoredBotSession | null> {
+  const id = env.INCIDENT_STATE.idFromName(threadTs);
+  const stub = env.INCIDENT_STATE.get(id);
+  const response = await stub.fetch(new Request('http://internal/bot-session'));
+  if (!response.ok) return null;
+  const data = await response.json() as StoredBotSession | null;
+  return data;
+}
+
+async function saveSessionToDO(env: Env, threadTs: string, session: Session): Promise<void> {
+  const id = env.INCIDENT_STATE.idFromName(threadTs);
+  const stub = env.INCIDENT_STATE.get(id);
+  await stub.fetch(new Request('http://internal/bot-session', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session, threadTs }),
+  }));
+}
+
+function deserializeSession(stored: StoredBotSession): Session {
+  return {
+    ...stored.session,
+    participants: new Map(stored.session.participants),
+  } as Session;
+}
+
+function createOrchestrator(env: Env, session: Session, userId: string): AgentOrchestrator {
+  return new AgentOrchestrator(
+    env.ANTHROPIC_API_KEY,
+    {
+      db: env.DB,
+      apiKeys: {
+        pagerduty: env.PAGERDUTY_API_KEY,
+        sumo: {
+          accessId: env.SUMO_ACCESS_ID,
+          accessKey: env.SUMO_ACCESS_KEY,
+        },
+        sentry: env.SENTRY_AUTH_TOKEN,
+        github: {
+          appId: env.GITHUB_APP_ID,
+          privateKey: env.GITHUB_PRIVATE_KEY,
+        },
+      },
+      incidentId: session.incidentId,
+      userId,
+      useMocks: env.USE_MOCKS === 'true',
+    },
+    env.AUDIT_LOGS,
+    session.id,
+    session.incidentId
+  );
 }
 
 /**
@@ -53,8 +108,17 @@ export function createSlackApp(env: Env): App {
       return;
     }
 
-    // Get or create session for this thread
-    let sessionState = sessions.get(threadTs);
+    // Get session from Durable Object (survives Worker restarts)
+    let sessionState: SessionState | null = null;
+    const storedSession = await getSessionFromDO(env, threadTs);
+    if (storedSession) {
+      const session = deserializeSession(storedSession);
+      sessionState = {
+        session,
+        orchestrator: createOrchestrator(env, session, user),
+        threadTs: storedSession.threadTs,
+      };
+    }
 
     // Parse the command from the mention
     const command = parseCommand(text);
@@ -75,7 +139,8 @@ export function createSlackApp(env: Env): App {
             channelId: channel,
             threadTs,
           });
-          sessions.set(threadTs, sessionState);
+          // Save session to Durable Object
+          await saveSessionToDO(env, threadTs, sessionState.session);
           break;
 
         case 'approve':
@@ -93,6 +158,8 @@ export function createSlackApp(env: Env): App {
             requestId: command.requestId,
             threadTs,
           });
+          // Save updated session
+          await saveSessionToDO(env, threadTs, sessionState.session);
           break;
 
         case 'handoff':
@@ -108,6 +175,8 @@ export function createSlackApp(env: Env): App {
             toUserId: command.toUserId!,
             threadTs,
           });
+          // Save updated session after handoff
+          await saveSessionToDO(env, threadTs, sessionState.session);
           break;
 
         case 'status':
@@ -138,6 +207,8 @@ export function createSlackApp(env: Env): App {
             userId: user,
             threadTs,
           });
+          // Save updated session (participant activity)
+          await saveSessionToDO(env, threadTs, sessionState.session);
           break;
       }
     } catch (error) {
@@ -185,22 +256,29 @@ export function createSlackApp(env: Env): App {
 
     if (!threadTs || !requestId) return;
 
-    const sessionState = sessions.get(threadTs);
-    if (!sessionState) return;
+    // Get session from Durable Object
+    const storedSession = await getSessionFromDO(env, threadTs);
+    if (!storedSession) return;
+
+    const session = deserializeSession(storedSession);
+    const orchestrator = createOrchestrator(env, session, userId);
 
     // Use respond instead of say for action handlers
-    const response = await sessionState.orchestrator.continueWithApproval(
+    const response = await orchestrator.continueWithApproval(
       requestId,
       true,
       userId,
       {
-        session: sessionState.session,
+        session,
         message: '',
         userId,
         threadTs,
-        channelId: sessionState.session.channelId,
+        channelId: session.channelId,
       }
     );
+
+    // Save updated session
+    await saveSessionToDO(env, threadTs, session);
 
     await respond({
       blocks: agentResponseBlock(response.message, response.actions) as AnyBlock[],
@@ -220,21 +298,28 @@ export function createSlackApp(env: Env): App {
 
     if (!threadTs || !requestId) return;
 
-    const sessionState = sessions.get(threadTs);
-    if (!sessionState) return;
+    // Get session from Durable Object
+    const storedSession = await getSessionFromDO(env, threadTs);
+    if (!storedSession) return;
 
-    const response = await sessionState.orchestrator.continueWithApproval(
+    const session = deserializeSession(storedSession);
+    const orchestrator = createOrchestrator(env, session, userId);
+
+    const response = await orchestrator.continueWithApproval(
       requestId,
       false,
       userId,
       {
-        session: sessionState.session,
+        session,
         message: '',
         userId,
         threadTs,
-        channelId: sessionState.session.channelId,
+        channelId: session.channelId,
       }
     );
+
+    // Save updated session
+    await saveSessionToDO(env, threadTs, session);
 
     await respond({
       blocks: agentResponseBlock(response.message, response.actions) as AnyBlock[],
@@ -264,9 +349,10 @@ function parseCommand(text: string): Command {
 
   if (cleaned.startsWith('investigate')) {
     const match = cleaned.match(/investigate\s+([A-Za-z0-9-]+)/);
+    const rawId = match?.[1];
     return {
       type: 'investigate',
-      incidentId: match?.[1],
+      incidentId: rawId ? validateIncidentId(rawId) : undefined,
     };
   }
 
@@ -342,30 +428,7 @@ async function handleInvestigate(
   });
 
   // Create orchestrator
-  const orchestrator = new AgentOrchestrator(
-    env.ANTHROPIC_API_KEY,
-    {
-      db: env.DB,
-      apiKeys: {
-        pagerduty: env.PAGERDUTY_API_KEY,
-        sumo: {
-          accessId: env.SUMO_ACCESS_ID,
-          accessKey: env.SUMO_ACCESS_KEY,
-        },
-        sentry: env.SENTRY_AUTH_TOKEN,
-        github: {
-          appId: env.GITHUB_APP_ID,
-          privateKey: env.GITHUB_PRIVATE_KEY,
-        },
-      },
-      incidentId: options.incidentId,
-      userId: options.userId,
-      useMocks: env.USE_MOCKS === 'true',
-    },
-    env.AUDIT_LOGS,
-    session.id,
-    options.incidentId
-  );
+  const orchestrator = createOrchestrator(env, session, options.userId);
 
   // Show thinking indicator
   await say({

@@ -10,6 +10,7 @@ import type {
   AuditEntry,
   Command,
   HandoffSummary,
+  ApprovalRequest,
 } from '../types';
 
 interface IncidentStateData {
@@ -19,6 +20,13 @@ interface IncidentStateData {
   hypotheses: Hypothesis[];
   context: Map<string, unknown>;
   auditLog: AuditEntry[];
+  botSession: BotSessionData | null;
+  approvals: Map<string, ApprovalRequest>;
+}
+
+interface BotSessionData {
+  session: Session;
+  threadTs: string;
 }
 
 interface TimelineEntry {
@@ -55,6 +63,8 @@ export class IncidentState implements DurableObject {
       hypotheses: [],
       context: new Map(),
       auditLog: [],
+      botSession: null,
+      approvals: new Map(),
     };
   }
 
@@ -66,6 +76,7 @@ export class IncidentState implements DurableObject {
       this.data = {
         ...stored,
         context: new Map(Object.entries(stored.context || {})),
+        approvals: new Map(Object.entries(stored.approvals || {})),
       };
     }
     this.initialized = true;
@@ -75,6 +86,7 @@ export class IncidentState implements DurableObject {
     await this.state.storage.put('data', {
       ...this.data,
       context: Object.fromEntries(this.data.context),
+      approvals: Object.fromEntries(this.data.approvals),
     });
   }
 
@@ -199,6 +211,55 @@ export class IncidentState implements DurableObject {
           context: Object.fromEntries(this.data.context),
           auditLogCount: this.data.auditLog.length,
         });
+      }
+
+      // Bot session state (for Slack bot session persistence)
+      if (path === '/bot-session' && method === 'GET') {
+        return this.jsonResponse(await this.getBotSession());
+      }
+
+      if (path === '/bot-session' && method === 'PUT') {
+        const body = await request.json() as { session: Session; threadTs: string };
+        return this.jsonResponse(await this.saveBotSession(body.session, body.threadTs));
+      }
+
+      if (path === '/bot-session' && method === 'DELETE') {
+        return this.jsonResponse(await this.deleteBotSession());
+      }
+
+      // Approval management
+      if (path === '/approvals' && method === 'GET') {
+        return this.jsonResponse(await this.listApprovals());
+      }
+
+      if (path === '/approvals' && method === 'POST') {
+        const body = await request.json() as ApprovalRequest;
+        return this.jsonResponse(await this.saveApproval(body));
+      }
+
+      if (path.startsWith('/approvals/') && method === 'GET') {
+        const approvalId = path.split('/')[2];
+        if (!approvalId) {
+          return this.errorResponse('Approval ID required', 400);
+        }
+        return this.jsonResponse(await this.getApproval(approvalId));
+      }
+
+      if (path.startsWith('/approvals/') && method === 'PATCH') {
+        const approvalId = path.split('/')[2];
+        const body = await request.json() as Partial<ApprovalRequest>;
+        if (!approvalId) {
+          return this.errorResponse('Approval ID required', 400);
+        }
+        return this.jsonResponse(await this.updateApproval(approvalId, body));
+      }
+
+      if (path.startsWith('/approvals/') && method === 'DELETE') {
+        const approvalId = path.split('/')[2];
+        if (!approvalId) {
+          return this.errorResponse('Approval ID required', 400);
+        }
+        return this.jsonResponse(await this.deleteApproval(approvalId));
       }
 
       return this.errorResponse('Not found', 404);
@@ -461,6 +522,65 @@ export class IncidentState implements DurableObject {
       .filter(t => t.type === 'decision')
       .slice(-5)
       .map(t => t.description);
+  }
+
+  // Bot session management (for Slack bot session persistence)
+  private async getBotSession(): Promise<BotSessionData | null> {
+    return this.data.botSession;
+  }
+
+  private async saveBotSession(session: Session, threadTs: string): Promise<BotSessionData> {
+    // Serialize the participants Map to an array for storage
+    const sessionToStore = {
+      ...session,
+      participants: Array.from(session.participants.entries()),
+    };
+
+    this.data.botSession = {
+      session: sessionToStore as unknown as Session,
+      threadTs,
+    };
+    await this.persist();
+    return this.data.botSession;
+  }
+
+  private async deleteBotSession(): Promise<{ deleted: boolean }> {
+    this.data.botSession = null;
+    await this.persist();
+    return { deleted: true };
+  }
+
+  // Approval management
+  private async listApprovals(): Promise<ApprovalRequest[]> {
+    return Array.from(this.data.approvals.values());
+  }
+
+  private async getApproval(approvalId: string): Promise<ApprovalRequest | null> {
+    return this.data.approvals.get(approvalId) ?? null;
+  }
+
+  private async saveApproval(approval: ApprovalRequest): Promise<ApprovalRequest> {
+    this.data.approvals.set(approval.id, approval);
+    await this.persist();
+    return approval;
+  }
+
+  private async updateApproval(approvalId: string, updates: Partial<ApprovalRequest>): Promise<ApprovalRequest | null> {
+    const existing = this.data.approvals.get(approvalId);
+    if (!existing) return null;
+
+    const updated: ApprovalRequest = { ...existing, ...updates };
+    this.data.approvals.set(approvalId, updated);
+    await this.persist();
+    return updated;
+  }
+
+  private async deleteApproval(approvalId: string): Promise<{ deleted: boolean }> {
+    const existed = this.data.approvals.delete(approvalId);
+    if (existed) {
+      await this.persist();
+    }
+    return { deleted: existed };
   }
 
   // Response helpers

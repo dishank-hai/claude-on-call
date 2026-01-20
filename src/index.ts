@@ -5,18 +5,118 @@
 
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
+import type { Context, Next } from 'hono';
 import type { Env } from './types';
 import { IncidentState } from './state/incident';
-import { createSlackApp } from './slack/bot';
+import { validateEnv } from './config';
 
 // Re-export Durable Object
 export { IncidentState };
+
+// Simple in-memory rate limiter
+// Note: This is per-isolate and will be improved with Durable Objects later
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minute
+const RATE_LIMIT_MAX_REQUESTS = 100; // 100 requests per minute per IP
+
+interface RateLimitEntry {
+  count: number;
+  resetAt: number;
+}
+
+const rateLimitStore = new Map<string, RateLimitEntry>();
+
+function getClientIP(c: Context<{ Bindings: Env }>): string {
+  const cfIp = c.req.header('cf-connecting-ip');
+  if (cfIp) return cfIp;
+
+  const forwardedFor = c.req.header('x-forwarded-for');
+  if (forwardedFor) {
+    const first = forwardedFor.split(',')[0];
+    if (first) return first.trim();
+  }
+
+  return 'unknown';
+}
+
+function checkRateLimit(ip: string): { allowed: boolean; remaining: number; resetAt: number } {
+  const now = Date.now();
+  const entry = rateLimitStore.get(ip);
+
+  // Clean up expired entry
+  if (entry && now >= entry.resetAt) {
+    rateLimitStore.delete(ip);
+  }
+
+  const currentEntry = rateLimitStore.get(ip);
+
+  if (!currentEntry) {
+    // First request in this window
+    const resetAt = now + RATE_LIMIT_WINDOW_MS;
+    rateLimitStore.set(ip, { count: 1, resetAt });
+    return { allowed: true, remaining: RATE_LIMIT_MAX_REQUESTS - 1, resetAt };
+  }
+
+  if (currentEntry.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return { allowed: false, remaining: 0, resetAt: currentEntry.resetAt };
+  }
+
+  currentEntry.count++;
+  return { allowed: true, remaining: RATE_LIMIT_MAX_REQUESTS - currentEntry.count, resetAt: currentEntry.resetAt };
+}
+
+// Rate limiting middleware
+async function rateLimitMiddleware(c: Context<{ Bindings: Env }>, next: Next) {
+  const ip = getClientIP(c);
+  const result = checkRateLimit(ip);
+
+  // Set rate limit headers
+  c.header('X-RateLimit-Limit', RATE_LIMIT_MAX_REQUESTS.toString());
+  c.header('X-RateLimit-Remaining', result.remaining.toString());
+  c.header('X-RateLimit-Reset', Math.ceil(result.resetAt / 1000).toString());
+
+  if (!result.allowed) {
+    return c.json(
+      { error: 'Too Many Requests', message: 'Rate limit exceeded. Please try again later.' },
+      429
+    );
+  }
+
+  return next();
+}
 
 // Create Hono app
 const app = new Hono<{ Bindings: Env }>();
 
 // Middleware
 app.use('*', cors());
+
+// Validate environment variables on every request
+app.use('*', async (c, next) => {
+  validateEnv(c.env);
+  await next();
+});
+
+// Apply rate limiting to API and Slack routes
+app.use('/api/*', rateLimitMiddleware);
+app.use('/slack/*', rateLimitMiddleware);
+
+// Authentication middleware for API routes
+function requireAuth(request: Request, env: Env): Response | null {
+  const apiKey = request.headers.get('X-API-Key');
+  if (!apiKey || apiKey !== env.API_KEY) {
+    return new Response('Unauthorized', { status: 401 });
+  }
+  return null; // Auth passed
+}
+
+// Apply authentication to all /api/* routes
+app.use('/api/*', async (c, next) => {
+  const authError = requireAuth(c.req.raw, c.env);
+  if (authError) {
+    return authError;
+  }
+  return next();
+});
 
 // Health check
 app.get('/health', (c) => {
