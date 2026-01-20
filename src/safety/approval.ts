@@ -216,7 +216,8 @@ export class ApprovalGate {
     actor: Actor
   ): Promise<ApprovalGateResult> {
     // Check if there's an existing approval for this exact action
-    for (const request of this.pendingApprovals.values()) {
+    const all = await this.storage.list();
+    for (const request of all) {
       if (
         request.toolName === toolName &&
         JSON.stringify(request.toolInput) === JSON.stringify(toolInput) &&
@@ -250,7 +251,8 @@ export class ApprovalGate {
     }
 
     // Check if commander has pre-approved
-    for (const request of this.pendingApprovals.values()) {
+    const all = await this.storage.list();
+    for (const request of all) {
       if (
         request.toolName === toolName &&
         JSON.stringify(request.toolInput) === JSON.stringify(toolInput) &&

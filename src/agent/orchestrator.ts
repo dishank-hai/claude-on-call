@@ -362,7 +362,7 @@ export class AgentOrchestrator {
     userId: string,
     request: AgentRequest
   ): Promise<AgentResponse> {
-    const approvalRequest = this.approvalGate.getPendingApproval(approvalRequestId);
+    const approvalRequest = await this.approvalGate.getPendingApproval(approvalRequestId);
 
     if (!approvalRequest) {
       return {
